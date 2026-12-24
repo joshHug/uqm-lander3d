@@ -1,3 +1,5 @@
+/* Modified 2026-12-24 by Josh Hug (with Claude) for the first-person 3D
+ * planet lander. See README.md at the top of the repository. */
 //Copyright Paul Reiche, Fred Ford. 1992-2002
 
 /*
@@ -16,6 +18,7 @@
  *  Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
  */
 
+#include "lander3d.h"
 #include "lander.h"
 #include "scan.h"
 #include "planets.h"
@@ -237,6 +240,12 @@ DoDiscoveryReport (SOUND ReadOutSounds)
 	context = GetScanContext (&ownContext);
 	OldContext = SetContext (context);
 	saveStamp = SaveContextFrame (NULL);
+	{	// If we are looking at the planet in 3D, show the report on top
+		RECT r;
+		GetContextClipRect (&r);
+		L3D_SetOverlay (r.corner.x, r.corner.y, r.extent.width,
+				r.extent.height);
+	}
 	{
 		FONT OldFont;
 		FRAME OldFontEffect;
@@ -264,6 +273,8 @@ DoDiscoveryReport (SOUND ReadOutSounds)
 		DestroyScanContext ();
 
 	DestroyDrawable (ReleaseDrawable (saveStamp.frame));
+
+	L3D_ClearOverlay ();
 
 	WaitForNoInput (WAIT_INFINITE, TRUE);
 }

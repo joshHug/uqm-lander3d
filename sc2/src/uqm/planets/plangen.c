@@ -1,3 +1,5 @@
+/* Modified 2026-12-24 by Josh Hug (with Claude) for the first-person 3D
+ * planet lander. See README.md at the top of the repository. */
 //Copyright Paul Reiche, Fred Ford. 1992-2002
 
 /*
@@ -28,6 +30,7 @@
 #include "libs/log.h"
 #include "libs/memlib.h"
 #include <math.h>
+#include <string.h>
 #include <time.h>
 
 
@@ -1719,6 +1722,9 @@ GenerateLightMap (SBYTE *pTopo, int w, int h)
 }
 
 // Sets the SysGenRNG to the required state first.
+SBYTE *ZoomElevation;
+		// elevation behind the last generated Orbit.TopoZoomFrame
+
 void
 GeneratePlanetSurface (PLANET_DESC *pPlanetDesc, FRAME SurfDefFrame)
 {
@@ -1897,6 +1903,13 @@ GeneratePlanetSurface (PLANET_DESC *pPlanetDesc, FRAME SurfDefFrame)
 					* (PLANALGO (PlanDataPtr->Type) == CRATERED_ALGO ? 2 : 1  ));
 			RenderTopography (Orbit->TopoZoomFrame, pScaledTopo,
 					MAP_WIDTH * 4, MAP_HEIGHT * 4);
+
+			// The 3D lander view builds its terrain from this
+			if (!ZoomElevation)
+				ZoomElevation = HMalloc (MAP_WIDTH * 4 * MAP_HEIGHT * 4);
+			if (ZoomElevation)
+				memcpy (ZoomElevation, pScaledTopo,
+						MAP_WIDTH * 4 * MAP_HEIGHT * 4);
 
 			HFree (pScaledTopo);
 		}

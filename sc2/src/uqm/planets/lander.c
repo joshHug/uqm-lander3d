@@ -1,3 +1,5 @@
+/* Modified 2026-12-24 by Josh Hug (with Claude) for the first-person 3D
+ * planet lander. See README.md at the top of the repository. */
 //Copyright Paul Reiche, Fred Ford. 1992-2002
 
 /*
@@ -18,6 +20,7 @@
 
 #include "lander.h"
 
+#include "lander3d.h"
 #include "lifeform.h"
 #include "scan.h"
 #include "../cons_res.h"
@@ -34,6 +37,12 @@
 #include "libs/graphics/gfx_common.h"
 #include "libs/mathlib.h"
 #include "libs/log.h"
+#include "libs/reslib.h"
+#include "options.h"
+#include "../starmap.h"
+#include "../sis.h"
+#include <ctype.h>
+#include <math.h>
 
 
 //define SPIN_ON_LAUNCH to let the planet spin while
@@ -207,6 +216,419 @@ DamageColorCycle (Color c, COUNT i)
 }
 
 static HELEMENT AddGroundDisaster (COUNT which_disaster);
+static void lightning_process (ELEMENT *ElementPtr);
+
+/* ------------------------------- 3D view -------------------------------
+ *
+ * The 3D view (lander3d.c) replaces the way the planet side is shown and how
+ * the lander is steered. Everything else is still decided by the code in
+ * this file, which also keeps drawing the 2D view, so it is possible to
+ * switch between the two at any time.
+ */
+
+#define L3D_DESCENT_TIME 9.0f
+#define L3D_ASCENT_TIME  4.6f
+#define L3D_TICK (1.0f / 35)
+#define L3D_TURN_RATE 1.95f /* radians per second */
+#define L3D_2PI 6.28318531f
+
+static struct
+{
+	bool on;           // L3D_Begin() was called
+	bool steering;     // position and heading below are up to date
+	int phase;
+	float phase_t;
+	float x, y;
+	float heading;
+	float turn;        // radians per second
+	float speed;       // surface units per tick
+	int max_crew;
+	int text_id;
+	char text[64];
+} view3d;
+
+static void
+view3dText (const char *fmt, int num, const char *name)
+{
+	char *p;
+
+	snprintf (view3d.text, sizeof (view3d.text), fmt, num, name);
+	for (p = view3d.text; *p; ++p)
+		*p = (char) toupper ((unsigned char) *p);
+	++view3d.text_id;
+}
+
+static int
+view3dEnergyKind (void)
+{	// There is no record of what an energy node is, except for its looks
+	static const struct { short w, h, kind; } looks[] =
+	{
+		{32, 34, L3D_EN_AQUAHELIX},   {31, 27, L3D_EN_BURVIXCASTER},
+		{43, 16, L3D_EN_EGGCASE},     {36, 27, L3D_EN_FWIFFO},
+		{20, 20, L3D_EN_MAIDENS},     {42, 34, L3D_EN_MOONBASE},
+		{43, 36, L3D_EN_RUINS},       {15, 18, L3D_EN_SUNDEVICE},
+		{33, 33, L3D_EN_SYREENVAULT}, {36, 25, L3D_EN_TAALODEVICE},
+		{33, 25, L3D_EN_UMGAHCASTER}, {28, 20, L3D_EN_URQUANWRECK},
+		{38, 32, L3D_EN_UTWIGBOMB},
+	};
+	FRAME f = pSolarSysState->PlanetSideFrame[1];
+	RECT r;
+	size_t i;
+
+	if (!f)
+		return L3D_EN_RUINS;
+	GetFrameRect (SetAbsFrameIndex (f, 0), &r);
+	for (i = 0; i < sizeof (looks) / sizeof (looks[0]); ++i)
+		if (looks[i].w == r.extent.width && looks[i].h == r.extent.height)
+			return looks[i].kind;
+	return L3D_EN_RUINS;
+}
+
+static void
+view3dObject (HELEMENT hElement, ELEMENT *ElementPtr, L3D_State *st)
+{
+	PRIMITIVE *pPrim = &DisplayArray[ElementPtr->PrimIndex];
+	COUNT scan = LOBYTE (ElementPtr->scan_node);
+	L3D_Object *o;
+	SIZE vx, vy;
+	int i;
+
+	if (st->num_objects >= L3D_MAX_OBJECTS
+			|| (ElementPtr->state_flags & DISAPPEARING))
+		return;
+	o = &st->objects[st->num_objects];
+	memset (o, 0, sizeof (*o));
+	o->id = (unsigned) (uintptr_t) hElement;
+	o->x = ElementPtr->next.location.x + 0.5f;
+	o->y = ElementPtr->next.location.y + 0.5f;
+
+	GetCurrentVelocityComponents (&ElementPtr->velocity, &vx, &vy);
+	o->moving = vx || vy;
+	if (o->moving)
+		o->heading = atan2f ((float) vx, (float) -vy);
+
+	if (ElementPtr->state_flags & FINITE_LIFE)
+	{
+		float total;
+
+		if (ElementPtr->playerNr == PS_HUMAN_PLAYER)
+		{
+			bool bang = ElementPtr->mass_points == DEATH_EXPLOSION;
+			o->kind = bang ? L3D_OBJ_EXPLOSION : L3D_OBJ_BOLT;
+			total = bang ? EXPLOSION_LIFE * 3 : 12;
+		}
+		else if (ElementPtr->preprocess_func == lightning_process)
+		{
+			o->kind = L3D_OBJ_LIGHTNING;
+			total = ElementPtr->cycle;
+		}
+		else
+		{
+			bool quake = ElementPtr->mass_points == EARTHQUAKE_DISASTER;
+			o->kind = quake ? L3D_OBJ_QUAKE : L3D_OBJ_LAVA;
+			total = GetFrameCount (pPrim->Object.Stamp.frame)
+					* (quake ? 3 : 1) - 1;
+		}
+		o->t = total > 0 ? 1 - ElementPtr->life_span / total : 1;
+		if (o->t < 0)
+			o->t = 0;
+		++st->num_objects;
+		return;
+	}
+
+	// XXX: APPEARING flag is set by scan.c for scanned blips
+	o->scanned = (ElementPtr->state_flags & APPEARING) != 0;
+	if (GetPrimType (pPrim) == STAMPFILL_PRIM)
+	{	// Flashing after a hit
+		Color c = GetPrimColor (pPrim);
+		for (i = DAMAGE_CYCLE; i > 1; --i)
+			if (sameColor (c, DamageColorCycle (c, i)))
+				break;
+		o->hit = sameColor (c, WHITE_COLOR) ? DAMAGE_CYCLE : i;
+	}
+
+	switch (scan)
+	{
+		case MINERAL_SCAN:
+			o->kind = L3D_OBJ_MINERAL;
+			o->sub = ElementCategory (ElementPtr->turn_wait);
+			i = GetFrameIndex (ElementPtr->next.image.frame)
+					- GetFrameIndex (ElementPtr->current.image.frame) - 1;
+			o->size = i < 0 ? 0 : i > 2 ? 2 : i;
+			o->heading = (o->id * 2654435761u >> 22) / 1024.0f * L3D_2PI;
+			break;
+		case ENERGY_SCAN:
+			o->kind = L3D_OBJ_ENERGY;
+			o->sub = view3dEnergyKind ();
+			break;
+		default:
+			o->kind = L3D_OBJ_CREATURE;
+			if (ElementPtr->hit_points == 0)
+				o->kind = L3D_OBJ_CANISTER;
+			else
+				o->sub = ElementPtr->mass_points & ~CREATURE_AWARE;
+			if (!o->moving && o->kind == L3D_OBJ_CREATURE)
+			{	// These look at you
+				float dx = view3d.x - o->x;
+				float w = MAP_WIDTH << MAG_SHIFT;
+				if (dx > w / 2)
+					dx -= w;
+				else if (dx < -w / 2)
+					dx += w;
+				o->heading = atan2f (dx, o->y - view3d.y);
+			}
+			break;
+	}
+	++st->num_objects;
+}
+
+// Tell the 3D view about the state of things
+static void
+view3dPublish (void)
+{
+	static L3D_State st;
+	PLANETSIDE_DESC *pPSD = planetSideDesc;
+	HELEMENT hElement, hNextElement;
+	int i;
+
+	if (!view3d.on || !pPSD)
+		return;
+
+	memset (&st, 0, sizeof (st));
+	if (!view3d.steering)
+	{	// controlled by the original code
+		view3d.x = curLanderLoc.x + 0.5f;
+		view3d.y = curLanderLoc.y + 0.5f;
+		view3d.heading = GetFrameIndex (LanderFrame[0]) * L3D_2PI / 16;
+		view3d.speed = 0;
+		view3d.turn = 0;
+	}
+	st.phase = view3d.phase;
+	st.phase_t = view3d.phase_t;
+	st.x = view3d.x;
+	st.y = view3d.y;
+	st.heading = view3d.heading;
+	st.speed = view3d.speed / L3D_TICK;
+	st.crew = crew_left;
+	st.max_crew = view3d.max_crew;
+	st.minerals = pPSD->ElementLevel;
+	st.max_minerals = pPSD->MaxElementLevel;
+	st.bio = pPSD->BiologicalLevel;
+	st.max_bio = MAX_SCROUNGED;
+	for (i = 0; i < NUM_ELEMENT_CATEGORIES && i < 8; ++i)
+		st.amounts[i] = pPSD->ElementAmounts[i];
+	st.shields = GET_GAME_STATE (LANDER_SHIELDS);
+	st.damage = damage_index;
+	st.shield_hit = shieldHit != 0;
+	st.dead = crew_left == 0;
+	st.fire_ready = weapon_wait == 0;
+	st.text_id = view3d.text_id;
+	memcpy (st.text, view3d.text, sizeof (st.text));
+
+	for (hElement = GetHeadElement (); hElement; hElement = hNextElement)
+	{
+		ELEMENT *ElementPtr;
+
+		LockElement (hElement, &ElementPtr);
+		hNextElement = GetSuccElement (ElementPtr);
+		if (ElementPtr->life_span || !(ElementPtr->state_flags & FINITE_LIFE))
+			view3dObject (hElement, ElementPtr, &st);
+		UnlockElement (hElement);
+	}
+	L3D_Update (&st);
+}
+
+static void
+view3dBegin (void)
+{
+	static const float star_rgb[NUM_STAR_COLORS][3] =
+	{	// in the order of STAR_COLOR
+		{0.62f, 0.75f, 1.00f}, // blue
+		{0.72f, 1.00f, 0.72f}, // green
+		{1.00f, 0.74f, 0.46f}, // orange
+		{1.00f, 0.52f, 0.40f}, // red
+		{1.00f, 1.00f, 1.00f}, // white
+		{1.00f, 0.92f, 0.68f}, // yellow
+	};
+	const PLANET_INFO *info = &pSolarSysState->SysInfo.PlanetInfo;
+	int w = MAP_WIDTH << MAG_SHIFT, h = MAP_HEIGHT << MAG_SHIFT;
+	int type = pSolarSysState->pOrbitalDesc->data_index & ~PLANET_SHIELDED;
+	int i, n = 0;
+	L3D_Planet p;
+	Color *colors;
+	BYTE *rgba;
+	HELEMENT hElement, hNextElement;
+
+	memset (&view3d, 0, sizeof (view3d));
+	if (!L3D_Enabled () || !ZoomElevation)
+		return;
+	colors = HMalloc (sizeof (Color) * w * h);
+	rgba = HMalloc (w * h * 4);
+	if (!colors || !rgba)
+	{
+		HFree (colors);
+		HFree (rgba);
+		return;
+	}
+	ReadFramePixelColors (pSolarSysState->Orbit.TopoZoomFrame, colors, w, h);
+	for (i = 0; i < w * h; ++i)
+	{
+		rgba[i * 4] = colors[i].r;
+		rgba[i * 4 + 1] = colors[i].g;
+		rgba[i * 4 + 2] = colors[i].b;
+		rgba[i * 4 + 3] = 255;
+	}
+
+	memset (&p, 0, sizeof (p));
+	p.width = w;
+	p.height = h;
+	p.elevation = (const signed char *) ZoomElevation;
+	p.rgba = rgba;
+	p.seed = (unsigned) pSolarSysState->pOrbitalDesc->rand_seed;
+	switch (type)
+	{
+		case WATER_WORLD:
+		case TELLURIC_WORLD:
+			p.liquid = L3D_LIQ_WATER;
+			if (info->SurfaceTemperature > 110
+					|| info->SurfaceTemperature < -60)
+				p.liquid = L3D_LIQ_NONE; // boiled off, or frozen solid
+			break;
+		case ACID_WORLD:
+		case CHLORINE_WORLD:
+			p.liquid = info->AtmoDensity ? L3D_LIQ_ACID : L3D_LIQ_NONE;
+			break;
+		case HYDROCARBON_WORLD:
+			p.liquid = L3D_LIQ_OIL;
+			break;
+		case MAGMA_WORLD:
+			p.liquid = L3D_LIQ_LAVA;
+			break;
+		default:
+			if (info->SurfaceTemperature > 500)
+				p.liquid = L3D_LIQ_LAVA;
+			break;
+	}
+	p.cratered = info->PlanDataPtr
+			&& PLANALGO (info->PlanDataPtr->Type) == CRATERED_ALGO;
+	p.temperature = info->SurfaceTemperature;
+	p.atmosphere = info->AtmoDensity / (float) EARTH_ATMOSPHERE;
+	p.weather = info->Weather;
+	p.tectonics = info->Tectonics;
+	p.gravity = info->SurfaceGravity;
+	i = STAR_COLOR (CurStarDescPtr->Type);
+	memcpy (p.sun_color, star_rgb[i < NUM_STAR_COLORS ? i : 0],
+			sizeof (p.sun_color));
+	GetPlanetOrMoonName (p.name, sizeof (p.name));
+	for (i = 0; p.name[i]; ++i)
+		p.name[i] = (char) toupper ((unsigned char) p.name[i]);
+
+	p.energy = -1;
+	for (i = 0; i < 3; ++i)
+		p.creatures[i] = -1;
+	for (hElement = GetHeadElement (); hElement; hElement = hNextElement)
+	{
+		ELEMENT *ElementPtr;
+
+		LockElement (hElement, &ElementPtr);
+		hNextElement = GetSuccElement (ElementPtr);
+		if (!(ElementPtr->state_flags & FINITE_LIFE))
+		{
+			COUNT scan = LOBYTE (ElementPtr->scan_node);
+			if (scan == ENERGY_SCAN)
+				p.energy = view3dEnergyKind ();
+			else if (scan == BIOLOGICAL_SCAN && ElementPtr->hit_points)
+			{
+				int c = ElementPtr->mass_points & ~CREATURE_AWARE;
+				for (i = 0; i < n && p.creatures[i] != c; ++i)
+					;
+				if (i == n && n < 3)
+					p.creatures[n++] = c;
+			}
+		}
+		UnlockElement (hElement);
+	}
+
+	view3d.max_crew = crew_left;
+	view3d.phase = L3D_DESCENT;
+	L3D_Begin (&p);
+	view3d.on = true;
+	HFree (colors);
+	HFree (rgba);
+}
+
+static void
+view3dEnd (void)
+{
+	BOOLEAN want = L3D_Wanted ();
+
+	if (view3d.on)
+		L3D_End ();
+	view3d.on = false;
+
+	// The view can be toggled at any time; remember the choice
+	if (!res_IsBoolean ("config.lander3d")
+			|| res_GetBoolean ("config.lander3d") != want)
+	{
+		res_PutBoolean ("config.lander3d", want);
+		SaveResourceIndex (configDir, "uqm.cfg", "config.", TRUE);
+	}
+}
+
+// First-person steering. Turning is smooth rather than in 16 steps, but the
+// (invisible) 2D lander still points in the nearest of its 16 directions.
+static void
+view3dSteer (SIZE *pdx, SIZE *pdy)
+{
+	const volatile int *key = CurrentInputState.key[PlayerControls[0]];
+	float w = MAP_WIDTH << MAG_SHIFT, h = MAP_HEIGHT << MAG_SHIFT;
+	float turn = 0, speed = 0, max;
+	int nx, ny;
+
+	view3d.steering = true;
+	max = (GET_GAME_STATE (IMPROVED_LANDER_SPEED) ? 28.0f : 16.0f)
+			/ LANDER_SPEED_DENOM;
+	if (key[KEY_LEFT])
+		turn -= L3D_TURN_RATE;
+	if (key[KEY_RIGHT])
+		turn += L3D_TURN_RATE;
+	if (key[KEY_UP])
+		speed = max;
+	else if (key[KEY_DOWN])
+		speed = -max / 2;
+	view3d.turn += (turn - view3d.turn) * 0.32f;
+	view3d.speed += (speed - view3d.speed) * 0.30f;
+	if (speed == 0 && fabsf (view3d.speed) < 0.02f)
+		view3d.speed = 0;
+
+	view3d.heading = fmodf (view3d.heading + view3d.turn * L3D_TICK
+			+ L3D_2PI, L3D_2PI);
+	view3d.x = fmodf (view3d.x + sinf (view3d.heading) * view3d.speed + w, w);
+	view3d.y -= cosf (view3d.heading) * view3d.speed;
+	if (view3d.y < 0.5f)
+		view3d.y = 0.5f;
+	else if (view3d.y > h - 0.5f)
+		view3d.y = h - 0.5f;
+
+	nx = (int) view3d.x;
+	ny = (int) view3d.y;
+	if (nx >= (int) w)
+		nx = (int) w - 1;
+	*pdx = nx - curLanderLoc.x;
+	if (*pdx > w / 2)
+		*pdx -= (SIZE) w;
+	else if (*pdx < -w / 2)
+		*pdx += (SIZE) w;
+	*pdy = ny - curLanderLoc.y;
+
+	LanderFrame[0] = SetAbsFrameIndex (LanderFrame[0], NORMALIZE_FACING (
+			(int) (view3d.heading / L3D_2PI * 16 + 0.5f)));
+	SetVelocityComponents (&GLOBAL (velocity),
+			(SIZE) (sinf (view3d.heading) * WORLD_TO_VELOCITY (view3d.speed
+			> 0 ? 1 : 0) * view3d.speed),
+			(SIZE) (-cosf (view3d.heading) * WORLD_TO_VELOCITY (view3d.speed
+			> 0 ? 1 : 0) * view3d.speed));
+}
 
 void
 object_animation (ELEMENT *ElementPtr)
@@ -456,6 +878,7 @@ DeltaLanderCrew (SIZE crew_delta, COUNT which_disaster)
 		}
 
 		damage_index = DAMAGE_CYCLE;
+		view3dPublish ();
 		if (shieldHit)
 			return;
 
@@ -535,6 +958,7 @@ pickupMineralNode (PLANETSIDE_DESC *pPSD, COUNT NumRetrieved,
 
 	if (pPSD->ElementLevel >= pPSD->MaxElementLevel)
 	{
+		view3dText ("%.0d%s", 0, "Cargo Hold Full");
 		// Lander full
 		PlaySound (SetAbsSoundIndex (LanderSounds, LANDER_FULL),
 				NotPositional (), NULL, GAME_SOUND_PRIORITY);
@@ -550,6 +974,8 @@ pickupMineralNode (PLANETSIDE_DESC *pPSD, COUNT NumRetrieved,
 	FillLanderHold (pPSD, MINERAL_SCAN, NumRetrieved);
 
 	EType = ElementPtr->turn_wait;
+	view3dText ("%d %s", NumRetrieved,
+			GAME_STRING (EType + ELEMENTS_STRING_BASE));
 	pPSD->ElementAmounts[ElementCategory (EType)] += NumRetrieved;
 
 	pPSD->NumFrames = NUM_TEXT_FRAMES;
@@ -588,6 +1014,7 @@ pickupBioNode (PLANETSIDE_DESC *pPSD, COUNT NumRetrieved)
 {
 	if (pPSD->BiologicalLevel >= MAX_SCROUNGED)
 	{
+		view3dText ("%.0d%s", 0, "Bio Storage Full");
 		// Lander is full.
 		PlaySound (SetAbsSoundIndex (LanderSounds, LANDER_FULL),
 				NotPositional (), NULL, GAME_SOUND_PRIORITY);
@@ -601,6 +1028,7 @@ pickupBioNode (PLANETSIDE_DESC *pPSD, COUNT NumRetrieved)
 	}
 
 	FillLanderHold (pPSD, BIOLOGICAL_SCAN, NumRetrieved);
+	view3dText ("%d %s", NumRetrieved, "Bio Data");
 
 	return true;
 }
@@ -1015,6 +1443,8 @@ BuildObjectList (void)
 	lander_flags &= ~KILL_CREW;
 
 	rand_val = TFB_Random ();
+	if (view3d.on && view3d.phase != L3D_SURFACE)
+		rand_val = 0xFFFFFFFF; // still up in the sky; no hazards
 	if (LOBYTE (HIWORD (rand_val)) < pPSD->FireChance)
 	{
 		AddGroundDisaster (LAVASPOT_DISASTER);
@@ -1251,6 +1681,8 @@ ScrollPlanetSide (SIZE dx, SIZE dy, int landingOffset)
 	UnbatchGraphics ();
 
 	SetContext (OldContext);
+
+	view3dPublish ();
 }
 
 static void
@@ -1399,6 +1831,7 @@ InitPlanetSide (POINT pt)
 	SetContext (PlanetContext);
 	SetContextFont (TinyFont);
 
+	if (!view3d.on)
 	{
 		RECT r;
 
@@ -1475,6 +1908,16 @@ LanderFire (SIZE facing)
 			COSINE (angle, WORLD_TO_VELOCITY (2 * 3)) + wdx,
 			SINE (angle, WORLD_TO_VELOCITY (2 * 3)) + wdy);
 
+	if (view3d.steering)
+	{	// Shoot exactly where we are looking
+		GetCurrentVelocityComponents (&GLOBAL (velocity), &wdx, &wdy);
+		SetVelocityComponents (&WeaponElementPtr->velocity,
+				(SIZE) (sinf (view3d.heading) * WORLD_TO_VELOCITY (2 * 3))
+				+ wdx,
+				(SIZE) (-cosf (view3d.heading) * WORLD_TO_VELOCITY (2 * 3))
+				+ wdy);
+	}
+
 	UnlockElement (hWeaponElement);
 
 	InsertElement (hWeaponElement, GetHeadElement ());
@@ -1529,6 +1972,12 @@ DoPlanetSide (LanderInputState *pMS)
 #define SHUTTLE_TURN_WAIT 2
 	if (GLOBAL (CurrentActivity) & CHECK_ABORT)
 		return (FALSE);
+
+	if (view3d.steering && !L3D_IsActive ())
+	{	// Back to the 2D view; start over with 2D steering
+		view3d.steering = false;
+		pMS->Initialized = FALSE;
+	}
 
 	if (!pMS->Initialized)
 	{
@@ -1591,7 +2040,13 @@ landerSpeedNumer = WORLD_TO_VELOCITY (48);
 		if (crew_left)
 		{
 			SIZE index = GetFrameIndex (LanderFrame[0]);
-			if (turn_wait)
+			if (view3d.on && L3D_IsActive ())
+			{
+				view3dSteer (&dx, &dy);
+				index = GetFrameIndex (LanderFrame[0]);
+				turn_wait = 0;
+			}
+			else if (turn_wait)
 				--turn_wait;
 			else if (CurrentInputState.key[PlayerControls[0]][KEY_LEFT] ||
 					CurrentInputState.key[PlayerControls[0]][KEY_RIGHT])
@@ -1623,7 +2078,11 @@ landerSpeedNumer = WORLD_TO_VELOCITY (48);
 				turn_wait = SHUTTLE_TURN_WAIT;
 			}
 
-			if (!CurrentInputState.key[PlayerControls[0]][KEY_UP])
+			if (view3d.on && L3D_IsActive ())
+			{
+				// dx, dy are known already
+			}
+			else if (!CurrentInputState.key[PlayerControls[0]][KEY_UP])
 			{
 				dx = 0;
 				dy = 0;
@@ -1803,6 +2262,59 @@ LandingTakeoffSequence (LanderInputState *inputState, BOOLEAN landing)
 		IdlePlanetSide (inputState, ONE_SECOND / 2);
 }
 
+// The way down from orbit, or back up, in 3D
+static void
+view3dFlight (LanderInputState *inputState, BOOLEAN landing)
+{
+	float rate = L3D_TICK / (landing ? L3D_DESCENT_TIME : L3D_ASCENT_TIME);
+	bool released = false;
+	TimeCount TimeOut;
+
+	view3d.phase = landing ? L3D_DESCENT : L3D_ASCENT;
+	view3d.phase_t = 0;
+	view3d.speed = 0;
+	view3d.turn = 0;
+	if (landing)
+		view3d.steering = false;
+	view3dPublish ();
+
+	// The first picture takes a while to prepare
+	TimeOut = GetTimeCounter () + ONE_SECOND * 5;
+	while (L3D_IsActive () && !L3D_Ready () && GetTimeCounter () < TimeOut)
+		SleepThread (ONE_SECOND / 60);
+
+	inputState->NextTime = GetTimeCounter () + PLANET_SIDE_RATE;
+	while (view3d.phase_t < 1 && L3D_IsActive ())
+	{
+		bool hurry;
+
+		UpdateInputState ();
+		if (GLOBAL (CurrentActivity) & CHECK_ABORT)
+			return;
+		hurry = CurrentInputState.key[PlayerControls[0]][KEY_WEAPON]
+				|| CurrentInputState.key[PlayerControls[0]][KEY_SPECIAL]
+				|| CurrentInputState.key[PlayerControls[0]][KEY_ESCAPE]
+				|| CurrentInputState.menu[KEY_MENU_SELECT]
+				|| CurrentInputState.menu[KEY_MENU_CANCEL];
+		if (!hurry)
+			released = true;
+		view3d.phase_t += rate * (hurry && released ? 4 : 1);
+		if (view3d.phase_t > 1)
+			view3d.phase_t = 1;
+
+		// keep the 2D lander off of the screen
+		ScrollPlanetSide (0, 0, -(SURFACE_HEIGHT / 2 + 10));
+		SleepThreadUntil (inputState->NextTime);
+		inputState->NextTime = GetTimeCounter () + PLANET_SIDE_RATE;
+	}
+
+	if (landing)
+	{
+		view3d.phase = L3D_SURFACE;
+		view3d.phase_t = 0;
+	}
+}
+
 void
 SetLanderTakeoff (void)
 {
@@ -1928,11 +2440,20 @@ PlanetSide (POINT planetLoc)
 	explosion_index = 0;
 
 	AnimateLanderWarmup ();
-	AnimateLaunch (LanderFrame[5]);
-	InitPlanetSide (planetLoc);
+	view3dBegin ();
+	if (view3d.on)
+	{
+		InitPlanetSide (planetLoc);
+		view3dFlight (&landerInputState, TRUE);
+	}
+	else
+	{
+		AnimateLaunch (LanderFrame[5]);
+		InitPlanetSide (planetLoc);
 
-	landerInputState.NextTime = GetTimeCounter () + PLANET_SIDE_RATE;
-	LandingTakeoffSequence (&landerInputState, TRUE);
+		landerInputState.NextTime = GetTimeCounter () + PLANET_SIDE_RATE;
+		LandingTakeoffSequence (&landerInputState, TRUE);
+	}
 	PSD.InTransit = FALSE;
 
 	landerInputState.Initialized = FALSE;
@@ -1948,6 +2469,7 @@ PlanetSide (POINT planetLoc)
 			DrawLanders ();
 
 			ReturnToOrbit ();
+			view3dEnd ();
 		}
 		else
 		{
@@ -1955,8 +2477,12 @@ PlanetSide (POINT planetLoc)
 			PlaySound (SetAbsSoundIndex (LanderSounds, LANDER_RETURNS),
 					NotPositional (), NULL, GAME_SOUND_PRIORITY + 1);
 
-			LandingTakeoffSequence (&landerInputState, FALSE);
+			if (view3d.on && L3D_IsActive ())
+				view3dFlight (&landerInputState, FALSE);
+			else
+				LandingTakeoffSequence (&landerInputState, FALSE);
 			ReturnToOrbit ();
+			view3dEnd ();
 			AnimateLaunch (LanderFrame[6]);
 			
 			DeltaSISGauges (crew_left, 0, 0);
@@ -1977,6 +2503,7 @@ PlanetSide (POINT planetLoc)
 		}
 	}
 
+	view3dEnd ();
 	planetSideDesc = NULL;
 
 	{

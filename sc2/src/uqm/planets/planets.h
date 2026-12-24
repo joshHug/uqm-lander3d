@@ -1,3 +1,5 @@
+/* Modified 2026-12-24 by Josh Hug (with Claude) for the first-person 3D
+ * planet lander. See README.md at the top of the repository. */
 //Copyright Paul Reiche, Fred Ford. 1992-2002
 
 /*
@@ -309,6 +311,7 @@ extern void DeltaTopography (COUNT num_iterations, SBYTE *DepthArray,
 
 extern void DrawPlanetSurfaceBorder (void);
 
+extern SBYTE *ZoomElevation;
 extern UNICODE* GetNamedPlanetaryBody (void);
 extern void GetPlanetOrMoonName (UNICODE *buf, COUNT bufsize);
 

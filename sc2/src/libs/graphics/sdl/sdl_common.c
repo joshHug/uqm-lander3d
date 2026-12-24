@@ -1,3 +1,5 @@
+/* Modified 2026-12-24 by Josh Hug (with Claude) for the first-person 3D
+ * planet lander. See README.md at the top of the repository. */
 //Copyright Paul Reiche, Fred Ford. 1992-2002
 
 /*
@@ -33,6 +35,7 @@
 #include "libs/log.h"
 #include "libs/memlib.h"
 #include "libs/vidlib.h"
+#include "uqm/planets/lander3d.h"
 
 SDL_Surface *SDL_Screen;
 SDL_Surface *TransitionScreen;
@@ -120,6 +123,11 @@ void
 TFB_ProcessEvents ()
 {
 	SDL_Event Event;
+	static BOOLEAN was3D = FALSE;
+
+	if (was3D && !L3D_IsActive ())
+		TFB_SwapBuffers (TFB_REDRAW_YES); // back to normal
+	was3D = L3D_IsActive ();
 
 	while (SDL_PollEvent (&Event) > 0)
 	{
@@ -144,6 +152,16 @@ TFB_ProcessEvents ()
 #endif
 			case SDL_QUIT:
 				QuitPosted = 1;
+				break;
+			case SDL_KEYDOWN:
+				if (Event.key.keysym.sym == SDLK_F3
+#if SDL_MAJOR_VERSION > 1
+						&& !Event.key.repeat
+#endif
+						)
+				{	// Switch between the 2D and 3D planet lander
+					L3D_SetEnabled (!L3D_Wanted ());
+				}
 				break;
 #if SDL_MAJOR_VERSION == 1
 			case SDL_VIDEOEXPOSE:    /* Screen needs to be redrawn */
@@ -192,6 +210,9 @@ TFB_SwapBuffers (int force_full_redraw)
 	fade_amount = GetFadeAmount ();
 	transition_amount = TransitionAmount;
 
+	if (L3D_IsActive ())
+		force_full_redraw = TFB_REDRAW_YES;
+
 	if (force_full_redraw == TFB_REDRAW_NO && !TFB_BBox.valid &&
 			fade_amount == 255 && transition_amount == 255 &&
 			last_fade_amount == 255 && last_transition_amount == 255)
@@ -204,6 +225,11 @@ TFB_SwapBuffers (int force_full_redraw)
 
 	last_fade_amount = fade_amount;
 	last_transition_amount = transition_amount;
+
+#if SDL_MAJOR_VERSION > 1
+	if (TFB_Pure_Show3D (fade_amount, system_box_active ? &system_box : NULL))
+		return;
+#endif
 
 	graphics_backend->preprocess (force_full_redraw, transition_amount,
 			fade_amount);

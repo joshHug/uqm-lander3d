@@ -1,3 +1,5 @@
+/* Modified 2026-12-24 by Josh Hug (with Claude) for the first-person 3D
+ * planet lander. See README.md at the top of the repository. */
 //Copyright Paul Reiche, Fred Ford. 1992-2002
 /*
  *  This program is free software; you can redistribute it and/or modify
@@ -20,6 +22,7 @@
 #include "libs/log.h"
 #include "scalers.h"
 #include "uqmversion.h"
+#include "uqm/planets/lander3d.h"
 
 #if SDL_MAJOR_VERSION > 1
 
@@ -123,6 +126,9 @@ FindBestRenderDriver (void)
 	return -1;
 }
 
+/* When to enlarge the window again for the 3D view, or 0 */
+static Uint32 enlargeTime = 0;
+
 int
 TFB_Pure_ConfigureVideo (int driver, int flags, int width, int height, int togglefullscreen)
 {
@@ -139,7 +145,7 @@ TFB_Pure_ConfigureVideo (int driver, int flags, int width, int height, int toggl
 				UQM_PATCH_VERSION, UQM_EXTRA_VERSION);
 		window = SDL_CreateWindow (caption,
 				SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-				width, height, 0);
+				width, height, SDL_WINDOW_ALLOW_HIGHDPI);
 		if (flags & TFB_GFXFLAGS_FULLSCREEN)
 		{
 			/* If we create the window fullscreen, it will have
@@ -195,6 +201,8 @@ TFB_Pure_ConfigureVideo (int driver, int flags, int width, int height, int toggl
 		{
 			SDL_SetWindowFullscreen (window, 0);
 			SDL_SetWindowSize (window, width, height);
+			/* macOS takes a moment to leave full screen */
+			enlargeTime = SDL_GetTicks () + 1200;
 		}
 	}
 
@@ -292,6 +300,7 @@ TFB_Pure_InitGraphics (int driver, int flags, const char *renderer, int width, i
 void
 TFB_Pure_UninitGraphics (void)
 {
+	L3D_Shutdown ();
 	if (renderer) {
 		SDL_DestroyRenderer (renderer);
 	}
@@ -460,6 +469,185 @@ TFB_SDL2_Postprocess (void)
 		TFB_SDL2_ScanLines ();
 
 	SDL_RenderPresent (renderer);
+}
+
+/* ---- 3D planet lander view ---- */
+
+static struct
+{
+	BOOLEAN shown;       /* the window is set up for 3D */
+	BOOLEAN resized;
+	SDL_Rect before, during;
+	SDL_Texture *texture;
+	int w, h;
+} view3D;
+
+static void
+TFB_SDL2_Enter3D (void)
+{
+	SDL_Rect screen, r;
+
+	view3D.shown = TRUE;
+	view3D.resized = FALSE;
+	SDL_ShowCursor (SDL_DISABLE);
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+	SDL_RenderSetVSync (renderer, 1);
+#endif
+
+	/* Make the most of the screen, for as long as we are down there */
+	if ((SDL_GetWindowFlags (window) & (SDL_WINDOW_FULLSCREEN
+			| SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_MAXIMIZED))
+			|| SDL_GetDisplayUsableBounds (SDL_GetWindowDisplayIndex (window),
+			&screen) != 0)
+		return;
+	SDL_GetWindowPosition (window, &view3D.before.x, &view3D.before.y);
+	SDL_GetWindowSize (window, &view3D.before.w, &view3D.before.h);
+	r.h = (screen.h - 40) * 94 / 100;
+	r.w = r.h * 16 / 10;
+	if (r.w > screen.w * 96 / 100)
+	{
+		r.w = screen.w * 96 / 100;
+		r.h = r.w * 10 / 16;
+	}
+	if (r.w <= view3D.before.w || r.h <= view3D.before.h)
+		return;
+	r.x = screen.x + (screen.w - r.w) / 2;
+	r.y = screen.y + 28 + (screen.h - 28 - r.h) / 2;
+	SDL_SetWindowSize (window, r.w, r.h);
+	SDL_SetWindowPosition (window, r.x, r.y);
+	view3D.during = r;
+	view3D.resized = TRUE;
+}
+
+static void
+TFB_SDL2_Leave3D (void)
+{
+	int w, h;
+
+	view3D.shown = FALSE;
+	SDL_ShowCursor ((GfxFlags & TFB_GFXFLAGS_FULLSCREEN) ? SDL_DISABLE
+			: SDL_ENABLE);
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+	SDL_RenderSetVSync (renderer, 0);
+#endif
+	SDL_GetWindowSize (window, &w, &h);
+	if (view3D.resized && !(SDL_GetWindowFlags (window)
+			& SDL_WINDOW_FULLSCREEN_DESKTOP)
+			&& w == view3D.during.w && h == view3D.during.h)
+	{
+		SDL_SetWindowSize (window, view3D.before.w, view3D.before.h);
+		SDL_SetWindowPosition (window, view3D.before.x, view3D.before.y);
+	}
+	if (view3D.texture)
+	{
+		SDL_DestroyTexture (view3D.texture);
+		view3D.texture = NULL;
+	}
+	SDL_RenderSetLogicalSize (renderer, ScreenWidth, ScreenHeight);
+}
+
+int
+TFB_Pure_Show3D (int fade_amount, SDL_Rect *system_box)
+{
+	int w, h, ow, oh, rect[4];
+	const void *pixels;
+
+	if (!L3D_IsActive ())
+	{
+		if (view3D.shown)
+			TFB_SDL2_Leave3D ();
+		return 0;
+	}
+	if (!view3D.shown)
+	{
+		enlargeTime = 0;
+		TFB_SDL2_Enter3D ();
+	}
+	else if (enlargeTime && SDL_TICKS_PASSED (SDL_GetTicks (), enlargeTime))
+	{	/* back from full screen */
+		BOOLEAN resized = view3D.resized;
+		SDL_Rect before = view3D.before;
+		enlargeTime = 0;
+		TFB_SDL2_Enter3D ();
+		if (resized)
+			view3D.before = before;
+	}
+
+	if (SDL_GetRendererOutputSize (renderer, &ow, &oh) != 0)
+		return 0;
+	pixels = L3D_RenderFrame (ow, oh, 0, &w, &h);
+	if (!L3D_IsActive ())
+	{	/* it does not work here */
+		TFB_SDL2_Leave3D ();
+		return 0;
+	}
+
+	/* The regular screen may be needed for the parts shown on top. This
+	 * also clears the window. */
+	TFB_SDL2_Preprocess (TFB_REDRAW_YES, 255, fade_amount);
+	if (pixels)
+	{
+		if (view3D.texture && (view3D.w != w || view3D.h != h))
+		{
+			SDL_DestroyTexture (view3D.texture);
+			view3D.texture = NULL;
+		}
+		if (!view3D.texture)
+		{
+			SDL_SetHint (SDL_HINT_RENDER_SCALE_QUALITY, "1");
+			view3D.texture = SDL_CreateTexture (renderer,
+					SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
+					w, h);
+			SDL_SetHint (SDL_HINT_RENDER_SCALE_QUALITY,
+					(GfxFlags & TFB_GFXFLAGS_SCALE_ANY) ? "1" : "0");
+			view3D.w = w;
+			view3D.h = h;
+		}
+		if (view3D.texture)
+			SDL_UpdateTexture (view3D.texture, NULL, pixels, w * 4);
+	}
+	if (view3D.texture)
+	{
+		SDL_RenderSetLogicalSize (renderer, 0, 0);
+		SDL_SetTextureBlendMode (view3D.texture, SDL_BLENDMODE_NONE);
+		SDL_RenderCopyEx (renderer, view3D.texture, NULL, NULL, 0, NULL,
+				SDL_FLIP_VERTICAL);
+		SDL_RenderSetLogicalSize (renderer, ScreenWidth, ScreenHeight);
+	}
+
+	if (L3D_GetOverlay (rect))
+	{
+		/* Show this part large, in the middle of the window */
+		SDL_Rect r, view;
+		int scale = ow * 6 / 10 / (rect[2] > 0 ? rect[2] : 1);
+		if (scale < 1)
+			scale = 1;
+		r.x = rect[0]; r.y = rect[1]; r.w = rect[2]; r.h = rect[3];
+		view.x = (ow / scale - r.w) / 2 - r.x;
+		view.y = (oh * 8 / 10 / scale - r.h) / 2 - r.y;
+		view.w = r.x + r.w;
+		view.h = r.y + r.h;
+		SDL_RenderSetLogicalSize (renderer, 0, 0);
+		SDL_RenderSetScale (renderer, scale, scale);
+		SDL_RenderSetViewport (renderer, &view);
+		graphics_backend->screen (TFB_SCREEN_MAIN, 255, &r);
+		SDL_RenderSetViewport (renderer, NULL);
+		SDL_RenderSetScale (renderer, 1, 1);
+		SDL_RenderSetLogicalSize (renderer, ScreenWidth, ScreenHeight);
+	}
+	if (fade_amount != 255)
+	{
+		Uint8 c = fade_amount < 255 ? 0 : 255;
+		int a = fade_amount < 255 ? 255 - fade_amount : fade_amount - 255;
+		SDL_RenderSetLogicalSize (renderer, 0, 0);
+		TFB_SDL2_ColorLayer (c, c, c, (Uint8) (a > 255 ? 255 : a), NULL);
+		SDL_RenderSetLogicalSize (renderer, ScreenWidth, ScreenHeight);
+	}
+	if (system_box)
+		graphics_backend->screen (TFB_SCREEN_MAIN, 255, system_box);
+
+	SDL_RenderPresent (renderer);
+	return 1;
 }
 
 #endif

@@ -1,3 +1,5 @@
+/* Modified 2026-12-24 by Josh Hug (with Claude) for the first-person 3D
+ * planet lander. See README.md at the top of the repository. */
 /*
  *  This program is free software; you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License as published by
@@ -14,6 +16,7 @@
  *  Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA 02111-1307, USA.
  */
 
+#include "uqm/planets/lander3d.h"
 #include "port.h"
 #include "libs/threadlib.h"
 #include "libs/graphics/drawcmd.h"
@@ -342,6 +345,10 @@ TFB_FlushGraphics (void)
 		{
 			TFB_SwapBuffers (TFB_REDRAW_FADING);
 					// if fading, redraw every frame
+		}
+		else if (L3D_IsActive ())
+		{	// the 3D planet lander view is always moving
+			TFB_SwapBuffers (TFB_REDRAW_FADING);
 		}
 		else
 		{

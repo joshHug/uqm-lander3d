@@ -1,3 +1,5 @@
+/* Modified 2026-12-24 by Josh Hug (with Claude) for the first-person 3D
+ * planet lander. See README.md at the top of the repository. */
 //Copyright Paul Reiche, Fred Ford. 1992-2002
 
 /*
@@ -55,6 +57,7 @@
 #endif
 #include "uqm/setup.h"
 #include "uqm/starcon.h"
+#include "uqm/planets/lander3d.h"
 
 
 #if defined (GFXMODULE_SDL)
@@ -640,6 +643,8 @@ getUserConfigOptions (struct options_struct *options)
 	getBoolConfigValue (&options->fullscreen, "config.fullscreen");
 	getBoolConfigValue (&options->scanlines, "config.scanlines");
 	getBoolConfigValue (&options->showFps, "config.showfps");
+	if (res_IsBoolean ("config.lander3d"))
+		L3D_SetEnabled (res_GetBoolean ("config.lander3d"));
 	getBoolConfigValue (&options->keepAspectRatio, "config.keepaspectratio");
 	getGammaConfigValue (&options->gamma, "config.gamma");
 

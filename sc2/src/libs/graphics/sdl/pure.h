@@ -1,3 +1,5 @@
+/* Modified 2026-12-24 by Josh Hug (with Claude) for the first-person 3D
+ * planet lander. See README.md at the top of the repository. */
 //Copyright Paul Reiche, Fred Ford. 1992-2002
 
 /*
@@ -23,6 +25,11 @@
 
 int TFB_Pure_InitGraphics (int driver, int flags, const char *renderer, int width, int height);
 void TFB_Pure_UninitGraphics (void);
+#if SDL_MAJOR_VERSION > 1
+int TFB_Pure_Show3D (int fade_amount, SDL_Rect *system_box);
+		// Draws the 3D planet lander view instead of the regular screen.
+		// Returns 0 if that is not wanted now
+#endif
 int TFB_Pure_ConfigureVideo (int driver, int flags, int width, int height, int togglefullscreen);
 void Scale_PerfTest (void);
 
