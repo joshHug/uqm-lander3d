@@ -1,3 +1,5 @@
+# Modified 2026-12-24 by Josh Hug (with Claude): compile the source file even when it is
+# not the first prerequisite (newer Xcode lists SDKSettings.json first).
 # Definitions for build tools for the makefile used by the UQM build system.
 # This file defines the build commands for tools using a gcc-like syntax
 # for arguments.
@@ -19,15 +21,15 @@ define act_windres
 endef
 
 define act_cc
-	$(COMPILE_C) -o "$@" $(CFLAGS) "$<"
+	$(COMPILE_C) -o "$@" $(CFLAGS) "$(firstword $(filter %.c,$^))"
 endef
 
 define act_cxx
-	$(COMPILE_CXX) -o "$@" $(CXXFLAGS) "$<"
+	$(COMPILE_CXX) -o "$@" $(CXXFLAGS) "$(firstword $(filter %.cpp,$^))"
 endef
 
 define act_objcc
-	$(COMPILE_OBJC) -o "$@" $(CFLAGS) "$<"
+	$(COMPILE_OBJC) -o "$@" $(CFLAGS) "$(firstword $(filter %.m,$^))"
 endef
 
 define act_link

@@ -1,3 +1,5 @@
+# Modified 2025-09-30 by Josh Hug: build on Apple Silicon and find
+# Homebrew libraries.
 # Set information on used programs and libraries
 # This file contains the information for the programs that test the
 # system on which the software is built.
@@ -77,9 +79,14 @@ useGccBuildTools() {
 }
 case "$HOST_SYSTEM" in
 	Darwin)
-		EXTRA_PLATFORM_GCC_FLAGS_COMPILE_C='-mmacosx-version-min=10.6 -arch x86_64'
-		EXTRA_PLATFORM_GCC_FLAGS_COMPILE_OBJC='-mmacosx-version-min=10.6 -arch x86_64'
-		EXTRA_PLATFORM_GCC_FLAGS_LINK='-mmacosx-version-min=10.6 -arch x86_64'
+		if uname -m | grep -Eq '^(arm64|aarch64)$'; then
+			MACOS_ARCH_FLAGS='-mmacosx-version-min=11.0 -arch arm64'
+		else
+			MACOS_ARCH_FLAGS='-mmacosx-version-min=10.6 -arch x86_64'
+		fi
+		EXTRA_PLATFORM_GCC_FLAGS_COMPILE_C="$MACOS_ARCH_FLAGS"
+		EXTRA_PLATFORM_GCC_FLAGS_COMPILE_OBJC="$MACOS_ARCH_FLAGS"
+		EXTRA_PLATFORM_GCC_FLAGS_LINK="$MACOS_ARCH_FLAGS"
 		useGccBuildTools
 		;;
 	WINSCW)

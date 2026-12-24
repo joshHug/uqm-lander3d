@@ -1,3 +1,5 @@
+# Modified 2025-09-30 by Josh Hug: build on Apple Silicon and find
+# Homebrew libraries.
 # Set information on used programs and libraries
 # This file contains the information for the programs that test the
 # system on which the software will be run.
@@ -21,6 +23,16 @@
 ##############################################################################
 # System specific build flags                                                #
 ##############################################################################
+
+if [ "$HOST_SYSTEM" = Darwin ] && [ -z "$DARWIN_BREW_PREFIX" ]; then
+	if [ -d /opt/homebrew ]; then
+		DARWIN_BREW_PREFIX=/opt/homebrew
+	elif [ -d /usr/local ]; then
+		DARWIN_BREW_PREFIX=/usr/local
+	else
+		DARWIN_BREW_PREFIX=
+	fi
+fi
 
 
 # CFLAGS
@@ -109,8 +121,13 @@ LIB_libpng_NAME="libpng"
 case "$HOST_SYSTEM" in
 	Darwin)
 		if not have_framework libpng; then
-			LIB_libpng_CFLAGS=""
-			LIB_libpng_LDFLAGS="-lpng"
+			if [ -n "$DARWIN_BREW_PREFIX" ]; then
+				LIB_libpng_CFLAGS="-I$DARWIN_BREW_PREFIX/include"
+				LIB_libpng_LDFLAGS="-L$DARWIN_BREW_PREFIX/lib -lpng"
+			else
+				LIB_libpng_CFLAGS=""
+				LIB_libpng_LDFLAGS="-lpng"
+			fi
 		fi
 		;;
 	*)
@@ -189,8 +206,13 @@ case "$HOST_SYSTEM" in
 		;;
 	Darwin)
 		if not have_framework vorbisfile Vorbis; then
-			LIB_vorbisfile_CFLAGS="-D__MACOSX__"
-			LIB_vorbisfile_LDFLAGS="-lvorbisfile -lvorbis"
+			if [ -n "$DARWIN_BREW_PREFIX" ]; then
+				LIB_vorbisfile_CFLAGS="-D__MACOSX__ -I$DARWIN_BREW_PREFIX/include"
+				LIB_vorbisfile_LDFLAGS="-L$DARWIN_BREW_PREFIX/lib -lvorbisfile -lvorbis -logg"
+			else
+				LIB_vorbisfile_CFLAGS="-D__MACOSX__"
+				LIB_vorbisfile_LDFLAGS="-lvorbisfile -lvorbis"
+			fi
 		fi
 		;;
 	QNX)
@@ -352,5 +374,4 @@ SYMBOL_wint_t_EXTRA="#include <wchar.h>"
 SYMBOL_iswgraph_EXTRA="#include <wctype.h>"
 
 SYMBOL_getopt_long_EXTRA="#include <getopt.h>"
-
 
