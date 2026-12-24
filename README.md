@@ -85,6 +85,14 @@ git fetch --unshallow
 git diff d6583f225 HEAD --stat
 ```
 
+## The prompt
+
+The mod was made with Claude Code. This was the first prompt, word for word:
+
+> mod the copy of urquan masters on this computer so that the lander levels are a full 3D first person experience in higher resolution than usual. it should go from orbit to ground good luck
+
+A few short follow-up messages came after it.
+
 ## License and credits
 
 The Ur-Quan Masters is copyright (C) 1992, 2002 Toys for Bob, Inc. It was created by Paul Reiche III and
